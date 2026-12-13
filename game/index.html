@@ -1,0 +1,702 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Emberbound — a roguelike deckbuilder</title>
+<style>
+  html, body { margin:0; height:100%; background:#14100e; overflow:hidden; }
+  #wrap { position:fixed; inset:0; display:flex; align-items:center; justify-content:center;
+          background:radial-gradient(1200px 700px at 50% 30%, #2b1d16 0%, #14100e 70%); }
+  canvas { width:min(100vw, calc(100vh * 16 / 9)); height:auto; aspect-ratio:16/9;
+           box-shadow:0 24px 80px rgba(0,0,0,.65); border-radius:10px; cursor:pointer; }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="cv" width="1280" height="720"
+  aria-label="Emberbound roguelike deckbuilder game"></canvas></div>
+<script>
+'use strict';
+/* Emberbound — climb the Ashen Spire with a deck you build as you go.
+   Map of branching rooms, turn-based card combat against enemies whose
+   intents are shown, card rewards, rests, events, a shop, relics, a boss.
+   Mouse or keys 1-9 / E / arrows. Static files only, no network. */
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+const W = 1280, H = 720;
+const params = new URLSearchParams(location.search);
+let seed = (parseInt(params.get('seed') || '7', 10) >>> 0) || 7;
+function rnd() { seed |= 0; seed = seed + 0x6D2B79F5 | 0;
+  let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+  t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+  return ((t ^ t >>> 14) >>> 0) / 4294967296; }
+const ri = (a, b) => a + Math.floor(rnd() * (b - a + 1));
+const pick = arr => arr[Math.floor(rnd() * arr.length)];
+function shuffle(a) { for (let i = a.length - 1; i > 0; i--) {
+  const j = Math.floor(rnd() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; }
+
+/* ---------------- cards ---------------- */
+const CARDS = {
+  strike:   { name:'Ember Strike', cost:1, kind:'atk', rar:'base', dmg:6, text:'Deal 6 damage.' },
+  guard:    { name:'Ash Guard', cost:1, kind:'skl', rar:'base', block:5, text:'Gain 5 Block.' },
+  cleave:   { name:'Cinder Cleave', cost:1, kind:'atk', rar:'common', dmg:4, aoe:1, text:'Deal 4 damage to ALL enemies.' },
+  jab:      { name:'Spark Jab', cost:0, kind:'atk', rar:'common', dmg:3, draw:1, text:'Deal 3 damage. Draw 1 card.' },
+  heavy:    { name:'Magma Maul', cost:2, kind:'atk', rar:'common', dmg:14, text:'Deal 14 damage.' },
+  twin:     { name:'Twin Flames', cost:1, kind:'atk', rar:'common', dmg:4, hits:2, text:'Deal 4 damage twice.' },
+  brace:    { name:'Stone Brace', cost:1, kind:'skl', rar:'common', block:8, text:'Gain 8 Block.' },
+  surge:    { name:'Kindling', cost:0, kind:'skl', rar:'common', energy:1, exhaust:1, text:'Gain 1 Energy. Exhaust.' },
+  insight:  { name:'Smoke Reading', cost:1, kind:'skl', rar:'common', draw:2, text:'Draw 2 cards.' },
+  expose:   { name:'Expose', cost:1, kind:'skl', rar:'common', vuln:2, text:'Apply 2 Vulnerable.' },
+  sap:      { name:'Sap Strength', cost:1, kind:'skl', rar:'common', weak:2, block:4, text:'Apply 2 Weak. Gain 4 Block.' },
+  venom:    { name:'Slag Venom', cost:1, kind:'atk', rar:'uncommon', dmg:4, poison:4, text:'Deal 4 damage. Apply 4 Poison.' },
+  drain:    { name:'Leech Coal', cost:1, kind:'atk', rar:'uncommon', dmg:7, heal:3, text:'Deal 7 damage. Heal 3 HP.' },
+  wall:     { name:'Obsidian Wall', cost:2, kind:'skl', rar:'uncommon', block:14, text:'Gain 14 Block.' },
+  rally:    { name:'War Chant', cost:1, kind:'pow', rar:'uncommon', str:2, text:'Gain 2 Strength.' },
+  inferno:  { name:'Inferno', cost:2, kind:'atk', rar:'rare', dmg:9, aoe:1, vuln:1, text:'Deal 9 to ALL. Apply 1 Vulnerable to ALL.' },
+  phoenix:  { name:'Phoenix Heart', cost:2, kind:'skl', rar:'rare', heal:8, draw:1, exhaust:1, text:'Heal 8 HP. Draw 1. Exhaust.' },
+  avalanche:{ name:'Ash Avalanche', cost:3, kind:'atk', rar:'rare', dmg:24, text:'Deal 24 damage.' },
+  tempo:    { name:'Quickstep', cost:0, kind:'skl', rar:'uncommon', block:3, draw:1, text:'Gain 3 Block. Draw 1 card.' },
+  brand:    { name:'Brand', cost:1, kind:'atk', rar:'uncommon', dmg:8, vuln:1, text:'Deal 8 damage. Apply 1 Vulnerable.' },
+};
+const REWARD_POOL = Object.keys(CARDS).filter(id => CARDS[id].rar !== 'base');
+const RELICS = [
+  { id:'heart', name:'Ember Heart', text:'+1 Energy on turn 1 of each combat.' },
+  { id:'aegis', name:'Basalt Aegis', text:'Start each combat with 8 Block.' },
+  { id:'fang', name:'Cinder Fang', text:'Start each combat with 1 Strength.' },
+  { id:'tome', name:'Ashen Tome', text:'Draw 1 extra card on turn 1.' },
+  { id:'vial', name:'Mending Vial', text:'Heal 6 HP after each combat.' },
+  { id:'purse', name:'Gilded Purse', text:'Gain 40 Gold now.' },
+];
+const ENEMIES = [
+  { name:'Soot Imp', hp:[20,26], moves:[['atk',6],['atk',8],['buff',2]] },
+  { name:'Cinder Hound', hp:[26,32], moves:[['atk',7],['atk',5],['atk',10]] },
+  { name:'Slag Golem', hp:[38,46], moves:[['atk',9],['def',10],['atk',12]] },
+  { name:'Ash Wraith', hp:[24,30], moves:[['weak',1],['atk',8],['atk',8]] },
+  { name:'Ember Cultist', hp:[28,34], moves:[['buff',3],['atk',7],['atk',9]] },
+  { name:'Magma Brute', hp:[48,58], moves:[['atk',13],['def',8],['atk',16]] },
+  { name:'Pyre Knight', hp:[42,50], moves:[['def',12],['atk',11],['atk',14]] },
+];
+const BOSS = { name:'The Kiln Warden', hp:[118,118],
+               moves:[['atk',14],['buff',3],['atk',18],['def',16],['atk',22]] };
+
+/* ---------------- run state ---------------- */
+let G = null;
+function newRun() {
+  seed = (parseInt(params.get('seed') || '7', 10) >>> 0) || 7;
+  G = { screen:'title', floor:0, gold:60, relics:[], kills:0, turns:0,
+    hp:72, maxHp:72,
+    deck:['strike','strike','strike','strike','strike','guard','guard','guard','guard','cleave','insight']
+      .map(id => ({ id, up:false })),
+    map:genMap(), at:null, combat:null, choices:null, msg:'', msgT:0,
+    floats:[], shake:0, muted:false, deckView:false, event:null, shop:null, rewardGold:0 };
+}
+function genMap() {
+  const rows = [];
+  for (let r = 0; r < 8; r++) {
+    const row = [];
+    for (let c = 0; c < 3; c++) {
+      let type = 'fight'; const roll = rnd();
+      if (r === 3 && c === 1) type = 'treasure';
+      else if (r === 6) type = c === 1 ? 'rest' : (roll < .5 ? 'fight' : 'elite');
+      else if (roll < .14) type = 'event';
+      else if (roll < .24) type = 'shop';
+      else if (roll < .32 && r > 1) type = 'elite';
+      else if (roll < .40 && r > 0) type = 'rest';
+      row.push({ r, c, type, done:false, x:340 + c * 300 + ri(-40, 40), y:622 - r * 60 });
+    }
+    rows.push(row);
+  }
+  rows.push([{ r:8, c:1, type:'boss', done:false, x:640, y:622 - 8 * 60 }]);
+  for (let r = 0; r < 8; r++) for (const n of rows[r])
+    n.next = rows[r + 1].filter(m => Math.abs(m.c - n.c) <= 1 || r === 7);
+  return rows;
+}
+function reachable(n) {
+  if (n.done) return false;
+  if (!G.at) return n.r === 0;
+  return G.at.next.includes(n);
+}
+function say(t) { G.msg = t; G.msgT = performance.now(); }
+
+/* ---------------- combat ---------------- */
+function startCombat(kind) {
+  const scale = 1 + G.floor * 0.07;
+  let foes = [];
+  if (kind === 'boss') foes = [makeEnemy(BOSS, scale)];
+  else if (kind === 'elite') foes = [makeEnemy(pick(ENEMIES.slice(4)), scale * 1.25),
+                                     makeEnemy(pick(ENEMIES.slice(0, 3)), scale)];
+  else { const n = G.floor < 2 ? ri(1, 2) : ri(2, 3);
+    for (let i = 0; i < n; i++) foes.push(makeEnemy(pick(ENEMIES), scale)); }
+  const C = G.combat = { kind, foes, turn:1, energy:3, block:0, str:0, weak:0, vuln:0,
+    hand:[], draw:shuffle(G.deck.slice()), discard:[], exhaust:[], target:0,
+    over:false, log:'Your move. Click a card to play it.' };
+  if (hasRelic('heart')) C.energy += 1;
+  if (hasRelic('aegis')) C.block += 8;
+  if (hasRelic('fang')) C.str += 1;
+  drawCards(hasRelic('tome') ? 6 : 5);
+  G.screen = 'combat';
+}
+function makeEnemy(def, scale) {
+  const hp = Math.round(ri(def.hp[0], def.hp[1]) * scale);
+  const e = { name:def.name, hp, maxHp:hp, block:0, str:0, weak:0, vuln:0,
+              poison:0, moves:def.moves, mi:ri(0, def.moves.length - 1), dead:false };
+  e.intent = e.moves[e.mi];
+  return e;
+}
+const hasRelic = id => G.relics.some(r => r.id === id);
+function drawCards(n) {
+  const C = G.combat;
+  for (let i = 0; i < n; i++) {
+    if (!C.draw.length) { C.draw = shuffle(C.discard); C.discard = []; }
+    if (C.draw.length && C.hand.length < 9) C.hand.push(C.draw.pop());
+  }
+}
+function cardVal(card, key) {
+  const base = CARDS[card.id][key] || 0;
+  if (!card.up || !base) return base;
+  return key === 'cost' ? base : Math.ceil(base * 1.5);
+}
+function damageEnemy(e, raw) {
+  let dmg = raw;
+  if (e.vuln > 0) dmg = Math.floor(dmg * 1.5);
+  const blocked = Math.min(e.block, dmg);
+  e.block -= blocked; dmg -= blocked; e.hp -= dmg;
+  addFloat(e, '-' + (dmg + blocked), dmg > 0 ? '#ffb199' : '#cfd8dc');
+  if (e.hp <= 0 && !e.dead) { e.dead = true; G.kills++; addFloat(e, 'SLAIN', '#ffd54f'); }
+}
+function damagePlayer(raw) {
+  const C = G.combat;
+  let dmg = raw;
+  if (C.vuln > 0) dmg = Math.floor(dmg * 1.5);
+  const blocked = Math.min(C.block, dmg);
+  C.block -= blocked; dmg -= blocked; G.hp -= dmg;
+  G.shake = Math.min(10, 3 + dmg);
+  addFloat(null, '-' + (dmg + blocked), dmg > 0 ? '#ff8a80' : '#cfd8dc');
+  if (G.hp <= 0) { G.hp = 0; G.screen = 'over'; }
+}
+function addFloat(e, text, color) {
+  const p = e ? enemyPos(G.combat.foes.indexOf(e)) : { x:250, y:300 };
+  G.floats.push({ x:p.x + ri(-30, 30), y:p.y - 110, text, color, t:performance.now() });
+}
+function playCard(i) {
+  const C = G.combat;
+  if (!C || C.over || G.screen !== 'combat') return;
+  const card = C.hand[i]; if (!card) return;
+  const def = CARDS[card.id];
+  if (def.cost > C.energy) { say('Not enough energy.'); return; }
+  C.energy -= def.cost;
+  C.hand.splice(i, 1);
+  const targets = def.aoe ? C.foes.filter(e => !e.dead)
+    : [C.foes[C.target] && !C.foes[C.target].dead ? C.foes[C.target]
+       : C.foes.find(e => !e.dead)].filter(Boolean);
+  const hits = def.hits || 1;
+  for (const e of targets) {
+    for (let h = 0; h < hits; h++) if (def.dmg) {
+      let d = cardVal(card, 'dmg') + C.str;
+      if (C.weak > 0) d = Math.floor(d * 0.75);
+      damageEnemy(e, Math.max(0, d));
+    }
+    if (def.vuln) e.vuln += cardVal(card, 'vuln');
+    if (def.weak) e.weak += cardVal(card, 'weak');
+    if (def.poison) e.poison += cardVal(card, 'poison');
+  }
+  if (def.block) C.block += cardVal(card, 'block');
+  if (def.draw) drawCards(cardVal(card, 'draw'));
+  if (def.energy) C.energy += def.energy;
+  if (def.str) C.str += cardVal(card, 'str');
+  if (def.heal) G.hp = Math.min(G.maxHp, G.hp + cardVal(card, 'heal'));
+  C.log = 'Played ' + def.name + (card.up ? '+' : '') + '.';
+  (def.exhaust ? C.exhaust : C.discard).push(card);
+  blip(def.kind === 'atk' ? 180 : 320);
+  checkCombatEnd();
+}
+function endTurn() {
+  const C = G.combat;
+  if (!C || C.over || G.screen !== 'combat') return;
+  C.discard.push(...C.hand); C.hand = [];
+  for (const e of C.foes) {
+    if (e.dead) continue;
+    if (e.poison > 0) { e.hp -= e.poison; addFloat(e, 'Poison ' + e.poison, '#a5d6a7');
+      e.poison--; if (e.hp <= 0) { e.dead = true; G.kills++; continue; } }
+    const [kind, val] = e.intent;
+    if (kind === 'atk') {
+      let dmg = val + e.str;
+      if (e.weak > 0) dmg = Math.floor(dmg * 0.75);
+      damagePlayer(dmg);
+      C.log = e.name + ' hits for ' + dmg + '.';
+    } else if (kind === 'def') { e.block += val; C.log = e.name + ' braces.'; }
+    else if (kind === 'buff') { e.str += val; C.log = e.name + ' grows stronger.'; }
+    else if (kind === 'weak') { C.weak += val; C.log = e.name + ' saps your strength.'; }
+    if (G.screen === 'over') return;
+    e.mi = (e.mi + 1) % e.moves.length;
+    e.intent = e.moves[e.mi];
+    if (e.vuln > 0) e.vuln--;
+    if (e.weak > 0) e.weak--;
+  }
+  C.turn++; G.turns++;
+  C.block = 0; C.energy = 3;
+  if (C.weak > 0) C.weak--;
+  if (C.vuln > 0) C.vuln--;
+  drawCards(5);
+  checkCombatEnd();
+}
+function checkCombatEnd() {
+  const C = G.combat;
+  if (!C || C.over || G.screen !== 'combat') return;
+  if (C.foes.every(e => e.dead)) {
+    C.over = true;
+    if (hasRelic('vial')) G.hp = Math.min(G.maxHp, G.hp + 6);
+    if (C.kind === 'boss') { G.screen = 'victory'; return; }
+    G.rewardGold = C.kind === 'elite' ? ri(35, 55) : ri(14, 28);
+    G.gold += G.rewardGold;
+    G.choices = shuffle(REWARD_POOL.slice()).slice(0, 3).map(id => ({ id, up:false }));
+    G.screen = 'reward';
+  }
+}
+/* ---------------- rooms ---------------- */
+function enterNode(n) {
+  if (!reachable(n)) return;
+  G.at = n; n.done = true; G.floor = n.r + 1;
+  blip(440);
+  if (n.type === 'fight') startCombat('fight');
+  else if (n.type === 'elite') startCombat('elite');
+  else if (n.type === 'boss') startCombat('boss');
+  else if (n.type === 'rest') G.screen = 'rest';
+  else if (n.type === 'treasure') {
+    const pool = RELICS.filter(r => !hasRelic(r.id));
+    const r = pool.length ? pick(pool) : RELICS[5];
+    G.relics.push(r);
+    if (r.id === 'purse') G.gold += 40;
+    G.event = { title:'Treasure', body:'You found the ' + r.name + '. ' + r.text,
+                opts:[['Take it and climb on', () => { G.screen = 'map'; }]] };
+    G.screen = 'event';
+  }
+  else if (n.type === 'shop') {
+    G.shop = shuffle(REWARD_POOL.slice()).slice(0, 3)
+      .map(id => ({ id, up:false, price: CARDS[id].rar === 'rare' ? 90 : CARDS[id].rar === 'uncommon' ? 65 : 45, sold:false }));
+    G.screen = 'shop';
+  }
+  else if (n.type === 'event') {
+    const evs = [
+      { title:'A Shrine of Coals', body:'Warm coals whisper an offer: blood for power.',
+        opts:[['Lose 8 HP, gain a rare card', () => { G.hp -= 8;
+                G.deck.push({ id:pick(['inferno','phoenix','avalanche']), up:false });
+                if (G.hp <= 0) G.screen = 'over'; else G.screen = 'map'; }],
+              ['Walk away', () => { G.screen = 'map'; }]] },
+      { title:'Abandoned Cache', body:'A scorched pack holds supplies — and a trap of cinders.',
+        opts:[['Take 45 Gold, take 5 damage', () => { G.gold += 45; G.hp -= 5;
+                if (G.hp <= 0) G.screen = 'over'; else G.screen = 'map'; }],
+              ['Leave it', () => { G.screen = 'map'; }]] },
+      { title:'The Smith', body:'A soot-covered smith will temper one card for 30 Gold.',
+        opts:[['Pay 30 Gold: upgrade a random card', () => {
+                if (G.gold >= 30) { G.gold -= 30; upgradeRandom(); }
+                G.screen = 'map'; }],
+              ['No thanks', () => { G.screen = 'map'; }]] },
+    ];
+    G.event = pick(evs);
+    G.screen = 'event';
+  }
+}
+function upgradeRandom() {
+  const cand = G.deck.filter(c => !c.up);
+  if (cand.length) { const c = pick(cand); c.up = true;
+    say(CARDS[c.id].name + ' upgraded!'); }
+}
+
+/* ---------------- sound ---------------- */
+let AC = null;
+function blip(freq) {
+  if (G.muted || typeof AudioContext === 'undefined') return;
+  try {
+    AC = AC || new AudioContext();
+    const o = AC.createOscillator(), g = AC.createGain();
+    o.frequency.value = freq; o.type = 'triangle';
+    g.gain.setValueAtTime(0.06, AC.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, AC.currentTime + 0.15);
+    o.connect(g).connect(AC.destination); o.start(); o.stop(AC.currentTime + 0.16);
+  } catch (e) { /* no audio */ }
+}
+
+/* ---------------- drawing ---------------- */
+let clickables = [];
+function btn(x, y, w, h, label, fn, opts = {}) {
+  clickables.push({ x, y, w, h, fn });
+  ctx.fillStyle = opts.bg || '#3a2a1e';
+  ctx.strokeStyle = opts.edge || '#c98a4b'; ctx.lineWidth = 2;
+  roundRect(x, y, w, h, 10); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = opts.fg || '#f3e2c7';
+  ctx.font = 'bold ' + (opts.size || 20) + 'px Georgia, serif';
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText(label, x + w / 2, y + h / 2 + 1);
+}
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+function text(t, x, y, size, color, align = 'center', bold = false) {
+  ctx.fillStyle = color;
+  ctx.font = (bold ? 'bold ' : '') + size + 'px Georgia, serif';
+  ctx.textAlign = align; ctx.textBaseline = 'middle';
+  ctx.fillText(t, x, y);
+}
+function wrap(t, x, y, maxW, size, color, lh = 22) {
+  ctx.font = size + 'px Georgia, serif';
+  const words = t.split(' '); let line = '', yy = y;
+  for (const wd of words) {
+    if (ctx.measureText(line + ' ' + wd).width > maxW && line) {
+      text(line, x, yy, size, color); line = wd; yy += lh;
+    } else line = line ? line + ' ' + wd : wd;
+  }
+  if (line) text(line, x, yy, size, color);
+  return yy;
+}
+function bg() {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#241812'); g.addColorStop(0.6, '#1a120d'); g.addColorStop(1, '#120d0a');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  // distant spire silhouettes + embers
+  ctx.fillStyle = 'rgba(0,0,0,0.35)';
+  ctx.beginPath(); ctx.moveTo(0, 720);
+  const peaks = [[0,520],[140,380],[260,500],[420,300],[560,470],[720,340],[900,500],[1060,360],[1280,520],[1280,720]];
+  for (const [x, y] of peaks) ctx.lineTo(x, y);
+  ctx.closePath(); ctx.fill();
+  for (let i = 0; i < 40; i++) {
+    const x = (i * 173) % W, y = (i * 97 + Math.floor(performance.now() / 40) + i * 31) % H;
+    ctx.fillStyle = 'rgba(255,' + (140 + (i % 5) * 20) + ',60,' + (0.25 + (i % 4) * 0.15) + ')';
+    ctx.beginPath(); ctx.arc(x, H - y, 1.6 + (i % 3), 0, 7); ctx.fill();
+  }
+}
+function hud() {
+  ctx.fillStyle = 'rgba(10,7,5,0.82)'; ctx.fillRect(0, 0, W, 52);
+  text('EMBERBOUND', 24, 27, 24, '#ffb74d', 'left', true);
+  text('♥ ' + G.hp + '/' + G.maxHp, 250, 27, 21, G.hp <= 18 ? '#ff8a80' : '#ef9a9a', 'left', true);
+  text('⬢ ' + G.gold + ' gold', 400, 27, 20, '#ffd54f', 'left');
+  text('Floor ' + Math.max(1, G.floor) + ' / 9', 560, 27, 20, '#d7ccc8', 'left');
+  text('Deck ' + G.deck.length, 720, 27, 20, '#bcaaa4', 'left');
+  clickables.push({ x:710, y:4, w:120, h:44, fn:() => { G.deckView = !G.deckView; } });
+  let rx = 880;
+  for (const r of G.relics) {
+    ctx.fillStyle = '#4e342e'; ctx.strokeStyle = '#ffb74d'; ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.arc(rx + 14, 26, 14, 0, 7); ctx.fill(); ctx.stroke();
+    text(r.name[0], rx + 14, 27, 16, '#ffe0b2', 'center', true);
+    rx += 36;
+  }
+  text(G.muted ? 'M: sound off' : 'M: sound on', 1256, 27, 15, '#8d6e63', 'right');
+  if (G.msg && performance.now() - G.msgT < 2600)
+    text(G.msg, 640, 76, 20, '#ffe082', 'center', true);
+}
+const RAR_COLOR = { base:'#9e9e9e', common:'#bcaaa4', uncommon:'#64b5f6', rare:'#ffd54f' };
+const KIND_COLOR = { atk:'#7b2d1e', skl:'#274b5c', pow:'#4a2c5a' };
+function drawCard(card, x, y, w, h, playable) {
+  const def = CARDS[card.id];
+  ctx.save();
+  if (!playable) ctx.globalAlpha = 0.55;
+  ctx.fillStyle = '#f5e6c8'; ctx.strokeStyle = RAR_COLOR[def.rar]; ctx.lineWidth = 4;
+  roundRect(x, y, w, h, 12); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = KIND_COLOR[def.kind];
+  roundRect(x + 6, y + 6, w - 12, 44, 8); ctx.fill();
+  text(def.name + (card.up ? '+' : ''), x + w / 2 + 12, y + 28, Math.min(17, w / 9.6), '#fff3e0', 'center', true);
+  // cost orb
+  ctx.fillStyle = '#ef6c00'; ctx.strokeStyle = '#ffe0b2'; ctx.lineWidth = 2.5;
+  ctx.beginPath(); ctx.arc(x + 22, y + 22, 17, 0, 7); ctx.fill(); ctx.stroke();
+  text(String(def.cost), x + 22, y + 23, 20, '#fff', 'center', true);
+  // art glyph
+  const glyph = def.kind === 'atk' ? '⚔' : def.kind === 'pow' ? '✦' : '🛡';
+  text(glyph, x + w / 2, y + h * 0.42, 52, KIND_COLOR[def.kind]);
+  text(def.kind === 'atk' ? 'ATTACK' : def.kind === 'pow' ? 'POWER' : 'SKILL',
+       x + w / 2, y + h * 0.58, 13, '#6d4c41', 'center', true);
+  const shown = def.text.replace(/\d+/g, m =>
+    String(card.up ? Math.ceil(+m * 1.5) : +m));
+  wrap(shown, x + w / 2, y + h * 0.70, w - 24, 16, '#3e2723', 20);
+  text(def.rar.toUpperCase(), x + w / 2, y + h - 16, 12, RAR_COLOR[def.rar], 'center', true);
+  ctx.restore();
+}
+function enemyPos(i) {
+  const n = G.combat ? G.combat.foes.length : 1;
+  if (n === 1) return { x:900, y:292 };
+  if (n === 2) return { x:800 + i * 260, y:292 };
+  return { x:700 + i * 230, y:292 };
+}
+function drawFigure(x, y, s, robe, skin, glyph) {
+  ctx.fillStyle = robe;
+  ctx.beginPath();
+  ctx.moveTo(x - 46 * s, y + 110 * s); ctx.lineTo(x - 30 * s, y - 30 * s);
+  ctx.lineTo(x + 30 * s, y - 30 * s); ctx.lineTo(x + 46 * s, y + 110 * s);
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle = skin;
+  ctx.beginPath(); ctx.arc(x, y - 58 * s, 30 * s, 0, 7); ctx.fill();
+  ctx.fillStyle = 'rgba(0,0,0,0.55)';
+  ctx.beginPath(); ctx.arc(x - 11 * s, y - 62 * s, 4.5 * s, 0, 7); ctx.fill();
+  ctx.beginPath(); ctx.arc(x + 11 * s, y - 62 * s, 4.5 * s, 0, 7); ctx.fill();
+  text(glyph, x, y + 34 * s, 44 * s, 'rgba(255,224,178,0.9)');
+}
+function hpBar(x, y, w, hp, maxHp, block) {
+  ctx.fillStyle = 'rgba(0,0,0,0.6)'; roundRect(x - w / 2, y, w, 22, 6); ctx.fill();
+  ctx.fillStyle = hp / maxHp > 0.35 ? '#c62828' : '#ef5350';
+  if (hp > 0) { roundRect(x - w / 2 + 2, y + 2, (w - 4) * Math.max(0, hp) / maxHp, 18, 5); ctx.fill(); }
+  text(hp + ' / ' + maxHp, x, y + 12, 15, '#fff', 'center', true);
+  if (block > 0) {
+    ctx.fillStyle = '#546e7a'; ctx.strokeStyle = '#eceff1'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(x - w / 2 - 4, y + 11, 16, 0, 7); ctx.fill(); ctx.stroke();
+    text(String(block), x - w / 2 - 4, y + 12, 15, '#fff', 'center', true);
+  }
+}
+function intentText(e) {
+  const [kind, val] = e.intent;
+  if (kind === 'atk') {
+    let d = val + e.str;
+    if (e.weak > 0) d = Math.floor(d * 0.75);
+    return '⚔ intends ' + d;
+  }
+  if (kind === 'def') return '🛡 intends block';
+  if (kind === 'buff') return '✦ intends to buff';
+  return '☁ intends to weaken';
+}
+function drawCombat() {
+  const C = G.combat;
+  // player
+  drawFigure(250, 292, 1.05, '#5d2a16', '#e8b48c', '♨');
+  text('You, the Emberbound', 250, 428, 19, '#ffe0b2', 'center', true);
+  hpBar(250, 442, 200, G.hp, G.maxHp, C.block);
+  const pstat = [C.str ? 'Strength ' + C.str : '', C.weak ? 'Weak ' + C.weak : '',
+                 C.vuln ? 'Vulnerable ' + C.vuln : ''].filter(Boolean).join('   ');
+  if (pstat) text(pstat, 250, 478, 16, '#ffccbc');
+  // enemies
+  C.foes.forEach((e, i) => {
+    const p = enemyPos(i);
+    if (e.dead) { ctx.globalAlpha = 0.25; }
+    const boss = C.kind === 'boss';
+    drawFigure(p.x, p.y, boss ? 1.7 : 1.1,
+               boss ? '#311b92' : ['#37474f', '#4e342e', '#263238'][i % 3],
+               '#b0a49a', boss ? '♛' : '☠');
+    ctx.globalAlpha = 1;
+    if (!e.dead) {
+      if (C.target === i) {
+        ctx.strokeStyle = '#ffd54f'; ctx.lineWidth = 3;
+        ctx.beginPath(); ctx.arc(p.x, p.y + 10, boss ? 130 : 95, 0, 7); ctx.stroke();
+      }
+      // intent bubble
+      ctx.fillStyle = 'rgba(20,12,8,0.88)'; ctx.strokeStyle = '#ff8a65'; ctx.lineWidth = 2;
+      roundRect(p.x - 92, p.y - 196, 184, 40, 10); ctx.fill(); ctx.stroke();
+      text(intentText(e), p.x, p.y - 175, 18, '#ffccbc', 'center', true);
+      text(e.name, p.x, p.y + 150, 19, '#ffe0b2', 'center', true);
+      hpBar(p.x, p.y + 164, 190, Math.max(0, e.hp), e.maxHp, e.block);
+      const st = [e.str ? 'Str ' + e.str : '', e.vuln ? 'Vuln ' + e.vuln : '',
+                  e.weak ? 'Weak ' + e.weak : '', e.poison ? 'Poison ' + e.poison : '']
+                  .filter(Boolean).join('  ');
+      if (st) text(st, p.x, p.y + 204, 15, '#bcaaa4');
+      clickables.push({ x:p.x - 80, y:p.y - 120, w:160, h:260,
+                        fn:() => { C.target = i; } });
+    }
+  });
+  text(C.log, 640, 96, 19, '#d7ccc8');
+  text('Turn ' + C.turn, 640, 122, 16, '#8d6e63');
+  // energy orbs
+  for (let i = 0; i < Math.max(3, C.energy); i++) {
+    ctx.fillStyle = i < C.energy ? '#ff9800' : 'rgba(255,255,255,0.14)';
+    ctx.strokeStyle = '#ffe0b2'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(70 + i * 46, 640, 19, 0, 7); ctx.fill(); ctx.stroke();
+  }
+  text(C.energy + ' energy', 70, 678, 16, '#ffcc80', 'left', true);
+  text('Draw ' + C.draw.length, 70, 588, 17, '#bcaaa4', 'left');
+  text('Discard ' + C.discard.length, 1190, 588, 17, '#bcaaa4', 'right');
+  btn(1080, 622, 170, 58, 'End Turn (E)', endTurn, { bg:'#6d2c12', size:20 });
+  // hand
+  const n = C.hand.length, cw = 168, ch = 224;
+  const totalW = n * (cw - 18);
+  C.hand.forEach((card, i) => {
+    const x = 640 - totalW / 2 + i * (cw - 18), y = 486;
+    drawCard(card, x, y, cw, ch, CARDS[card.id].cost <= C.energy);
+    text(String(i + 1), x + cw - 16, y + 20, 15, '#8d6e63', 'center', true);
+    clickables.push({ x, y, w:cw, h:ch, fn:() => playCard(i) });
+  });
+}
+const NODE_ICON = { fight:'⚔', elite:'☠', rest:'♨', shop:'⬢', event:'?', treasure:'✦', boss:'♛' };
+const NODE_NAME = { fight:'Fight', elite:'Elite', rest:'Rest', shop:'Shop',
+                    event:'Event', treasure:'Treasure', boss:'BOSS' };
+function drawMap() {
+  text('The Ashen Spire — choose your path', 640, 84, 30, '#ffe0b2', 'center', true);
+  for (const row of G.map) for (const n of row) for (const m of n.next || []) {
+    ctx.strokeStyle = n.done && G.at === n ? 'rgba(255,183,77,0.9)' : 'rgba(188,170,164,0.35)';
+    ctx.lineWidth = n.done && G.at === n ? 3.5 : 2;
+    ctx.setLineDash([6, 7]);
+    ctx.beginPath(); ctx.moveTo(n.x, n.y); ctx.lineTo(m.x, m.y); ctx.stroke();
+    ctx.setLineDash([]);
+  }
+  for (const row of G.map) for (const n of row) {
+    const can = reachable(n), boss = n.type === 'boss';
+    const r = boss ? 40 : 27;
+    ctx.fillStyle = n.done ? '#3e2723' : can ? '#6d2c12' : '#2a1d15';
+    ctx.strokeStyle = can ? '#ffd54f' : n.done ? '#8d6e63' : '#5d4037';
+    ctx.lineWidth = can ? 3.5 : 2;
+    ctx.beginPath(); ctx.arc(n.x, n.y, r, 0, 7); ctx.fill(); ctx.stroke();
+    text(NODE_ICON[n.type], n.x, n.y + 1, boss ? 38 : 26,
+         n.done ? '#8d6e63' : '#ffe0b2', 'center', true);
+    if (can) text(NODE_NAME[n.type], n.x, n.y + r + 16, 15, '#ffcc80', 'center', true);
+    if (can) clickables.push({ x:n.x - r, y:n.y - r, w:r * 2, h:r * 2,
+                               fn:() => enterNode(n) });
+  }
+  if (G.at) text('You are here', G.at.x, G.at.y - 44, 15, '#a5d6a7', 'center', true);
+  text('Glowing rooms are reachable. The Kiln Warden waits at the top.',
+       640, 692, 17, '#a1887f');
+}
+function drawChoiceCards(cards, onPick, skipLabel) {
+  cards.forEach((card, i) => {
+    const x = 250 + i * 270, y = 250;
+    drawCard(card, x, y, 220, 308, true);
+    clickables.push({ x, y, w:220, h:308, fn:() => onPick(i) });
+  });
+  if (skipLabel) btn(540, 600, 200, 54, skipLabel, () => onPick(-1));
+}
+function draw() {
+  clickables = [];
+  ctx.save();
+  if (G.shake > 0) { ctx.translate(ri(-G.shake, G.shake), ri(-G.shake, G.shake)); G.shake--; }
+  bg();
+  if (G.screen === 'title') {
+    text('EMBERBOUND', 640, 200, 92, '#ffb74d', 'center', true);
+    text('a roguelike deckbuilder', 640, 268, 30, '#d7ccc8');
+    wrap('Climb nine floors of the Ashen Spire. Fight with a deck you build ' +
+         'room by room, read enemy intents, rest, bargain, and face the Kiln Warden.',
+         640, 340, 760, 21, '#bcaaa4', 30);
+    btn(490, 470, 300, 70, 'Begin the climb', () => { G.screen = 'map'; },
+        { bg:'#6d2c12', size:26 });
+    text('Mouse, or keys 1-9 to play cards, E to end turn, M for sound',
+         640, 600, 17, '#8d6e63');
+  } else if (G.screen === 'map') { hud(); drawMap(); }
+  else if (G.screen === 'combat' || G.screen === 'rewardPending') { hud(); drawCombat(); }
+  else if (G.screen === 'reward') {
+    hud();
+    text('Victory! +' + G.rewardGold + ' gold', 640, 130, 40, '#ffd54f', 'center', true);
+    text('Add one card to your deck:', 640, 185, 23, '#ffe0b2');
+    drawChoiceCards(G.choices, i => {
+      if (i >= 0) { G.deck.push(G.choices[i]); say('Added ' + CARDS[G.choices[i].id].name); }
+      G.screen = 'map';
+    }, 'Skip');
+  } else if (G.screen === 'rest') {
+    hud();
+    text('♨ Rest Site', 640, 170, 44, '#ffb74d', 'center', true);
+    text('The coals are warm. Choose one:', 640, 230, 22, '#d7ccc8');
+    btn(340, 320, 280, 80, 'Heal ' + Math.floor(G.maxHp * 0.3) + ' HP', () => {
+      G.hp = Math.min(G.maxHp, G.hp + Math.floor(G.maxHp * 0.3)); G.screen = 'map';
+    }, { size:22 });
+    btn(660, 320, 280, 80, 'Upgrade a card', () => {
+      upgradeRandom(); G.screen = 'map';
+    }, { size:22 });
+  } else if (G.screen === 'event') {
+    hud();
+    text(G.event.title, 640, 180, 42, '#ffb74d', 'center', true);
+    wrap(G.event.body, 640, 260, 820, 23, '#e8dcc8', 32);
+    G.event.opts.forEach(([label, fn], i) =>
+      btn(390, 380 + i * 96, 500, 72, label, fn, { size:21 }));
+  } else if (G.screen === 'shop') {
+    hud();
+    text('⬢ The Cinder Merchant', 640, 130, 40, '#ffd54f', 'center', true);
+    text('You have ' + G.gold + ' gold. Click a card to buy it.', 640, 182, 21, '#ffe0b2');
+    G.shop.forEach((item, i) => {
+      const x = 250 + i * 270, y = 240;
+      ctx.save(); if (item.sold) ctx.globalAlpha = 0.3;
+      drawCard(item, x, y, 220, 308, G.gold >= item.price && !item.sold);
+      ctx.restore();
+      text(item.sold ? 'SOLD' : item.price + ' gold', x + 110, y + 340, 21,
+           '#ffd54f', 'center', true);
+      if (!item.sold) clickables.push({ x, y, w:220, h:308, fn:() => {
+        if (G.gold >= item.price) { G.gold -= item.price; item.sold = true;
+          G.deck.push({ id:item.id, up:false }); blip(660); }
+        else say('Not enough gold.');
+      } });
+    });
+    btn(540, 620, 200, 54, 'Leave shop', () => { G.screen = 'map'; });
+  } else if (G.screen === 'over') {
+    text('The embers fade…', 640, 240, 64, '#ef9a9a', 'center', true);
+    text('You fell on floor ' + G.floor + ' after ' + G.kills + ' kills and ' +
+         G.turns + ' turns.', 640, 330, 24, '#d7ccc8');
+    btn(490, 430, 300, 70, 'Climb again', () => { newRun(); G.screen = 'map'; },
+        { bg:'#6d2c12', size:25 });
+  } else if (G.screen === 'victory') {
+    text('♛ The Kiln Warden falls!', 640, 220, 58, '#ffd54f', 'center', true);
+    text('You conquered the Ashen Spire with ' + G.hp + ' HP left, ' + G.kills +
+         ' kills, a deck of ' + G.deck.length + ' cards and ' + G.relics.length + ' relics.',
+         640, 320, 24, '#ffe0b2');
+    btn(490, 430, 300, 70, 'New climb', () => { newRun(); G.screen = 'map'; },
+        { bg:'#6d2c12', size:25 });
+  }
+  // floating combat text
+  const now = performance.now();
+  G.floats = G.floats.filter(f => now - f.t < 1100);
+  for (const f of G.floats)
+    text(f.text, f.x, f.y - (now - f.t) / 14, 30, f.color, 'center', true);
+  if (G.deckView) {
+    ctx.fillStyle = 'rgba(8,5,3,0.93)'; ctx.fillRect(190, 70, 900, 580);
+    ctx.strokeStyle = '#c98a4b'; ctx.lineWidth = 2; ctx.strokeRect(190, 70, 900, 580);
+    text('Your deck (' + G.deck.length + ' cards) — click Deck again to close',
+         640, 108, 24, '#ffe0b2', 'center', true);
+    const counts = {};
+    for (const c of G.deck) {
+      const k = CARDS[c.id].name + (c.up ? '+' : '') + '  (' + CARDS[c.id].cost + ')';
+      counts[k] = (counts[k] || 0) + 1;
+    }
+    Object.keys(counts).sort().forEach((k, i) => {
+      const col = i % 2, row = Math.floor(i / 2);
+      text(counts[k] + ' × ' + k, 250 + col * 430, 155 + row * 34, 19, '#e8dcc8', 'left');
+    });
+  }
+  ctx.restore();
+}
+/* ---------------- input + boot ---------------- */
+cv.addEventListener('click', ev => {
+  const r = cv.getBoundingClientRect();
+  const x = (ev.clientX - r.left) * W / r.width;
+  const y = (ev.clientY - r.top) * H / r.height;
+  for (let i = clickables.length - 1; i >= 0; i--) {
+    const c = clickables[i];
+    if (x >= c.x && x <= c.x + c.w && y >= c.y && y <= c.y + c.h) { c.fn(); return; }
+  }
+});
+addEventListener('keydown', ev => {
+  const k = ev.key.toLowerCase();
+  if (k === 'm') { G.muted = !G.muted; return; }
+  if (G.screen === 'title' && (k === 'enter' || k === ' ')) { G.screen = 'map'; return; }
+  if (G.screen === 'combat') {
+    if (k >= '1' && k <= '9') playCard(+k - 1);
+    else if (k === 'e') endTurn();
+    else if (k === 'tab') { ev.preventDefault();
+      const C = G.combat;
+      do { C.target = (C.target + 1) % C.foes.length; } while (C.foes[C.target].dead);
+    }
+  }
+});
+newRun();
+/* Screenshot poses (?shot=...): deterministic scenes for the entry shots. */
+const shot = params.get('shot');
+if (shot === 'map') {
+  G.screen = 'map'; G.floor = 3;
+  G.at = G.map[2][1]; G.at.done = true;
+  G.map[0][1].done = true; G.map[1][1].done = true;
+  G.relics.push(RELICS[0], RELICS[2]); G.gold = 118; G.hp = 58;
+} else if (shot === 'combat') {
+  G.floor = 4; G.gold = 96; G.hp = 54;
+  G.relics.push(RELICS[0], RELICS[1]);
+  G.deck.push({ id:'venom', up:true }, { id:'rally', up:false }, { id:'inferno', up:false });
+  startCombat('elite');
+  G.combat.hand = [{ id:'inferno', up:false }, { id:'venom', up:true },
+                   { id:'brace', up:false }, { id:'twin', up:false },
+                   { id:'insight', up:false }];
+  G.combat.energy = 3; G.combat.block = 8; G.combat.str = 1;
+  G.combat.foes[0].vuln = 2; G.combat.foes[0].hp -= 12;
+  G.combat.log = 'Elite fight — read the intents, spend energy wisely.';
+} else if (shot === 'reward') {
+  G.floor = 5; G.gold = 143; G.hp = 47; G.rewardGold = 24;
+  G.relics.push(RELICS[0], RELICS[3], RELICS[4]);
+  G.choices = [{ id:'inferno', up:false }, { id:'phoenix', up:false },
+               { id:'avalanche', up:false }];
+  G.screen = 'reward';
+}
+function frame() { draw(); requestAnimationFrame(frame); }
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
